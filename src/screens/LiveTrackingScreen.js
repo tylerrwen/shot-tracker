@@ -20,6 +20,10 @@ const SHOT_THRESHOLD = 1.8;     // g-force magnitude to trigger detection
 const DEBOUNCE_MS   = 3000;     // min ms between shots
 const AUTO_DISMISS  = 8000;     // ms before result card auto-clears
 
+// Court zones — every shot is stamped with the currently selected zone so the
+// Shot Chart and Session Summary can build their per-zone heat maps.
+const ZONES = ['Left', 'Paint', 'Right', 'Mid', 'FT', '3PT'];
+
 const delay = ms => new Promise(r => setTimeout(r, ms));
 
 function formatElapsed(ms) {
@@ -187,6 +191,11 @@ export default function LiveTrackingScreen({ navigation }) {
   const [status,         setStatus]         = useState('idle');
   const [analysisResult, setAnalysisResult] = useState(null);
   const [capturedFrames, setCapturedFrames] = useState(null);
+  const [selectedZone,   setSelectedZone]   = useState('Mid');
+
+  // Keep a ref in sync so the accelerometer capture closure reads the live zone
+  const selectedZoneRef = useRef(selectedZone);
+  selectedZoneRef.current = selectedZone;
 
   // Stable refs
   const startTime     = useRef(null);
@@ -303,6 +312,7 @@ export default function LiveTrackingScreen({ navigation }) {
         ...prev,
         {
           result:          parsed.result === 'make' ? 'Make' : 'Miss',
+          zone:            selectedZoneRef.current,
           elapsed,
           confidence:      parsed.confidence,
           shotScore:       parsed.shot_score,
@@ -335,7 +345,7 @@ export default function LiveTrackingScreen({ navigation }) {
   function recordManually(result) {
     if (startTime.current === null) startTime.current = Date.now();
     const elapsed = formatElapsed(Date.now() - startTime.current);
-    setShots(prev => [...prev, { result, elapsed }]);
+    setShots(prev => [...prev, { result, zone: selectedZone, elapsed }]);
   }
 
   function dismiss() {
@@ -503,6 +513,26 @@ export default function LiveTrackingScreen({ navigation }) {
           {status === 'result'    && 'Logged — ready for next shot'}
           {status === 'error'     && 'Analysis failed'}
         </Text>
+
+        {/* Shooting zone — applied to every shot (auto + manual) */}
+        <Text style={styles.manualLabel}>Shooting Zone</Text>
+        <View style={styles.zoneRow}>
+          {ZONES.map(zone => {
+            const active = zone === selectedZone;
+            return (
+              <TouchableOpacity
+                key={zone}
+                style={[styles.zoneChip, active && styles.zoneChipActive]}
+                onPress={() => setSelectedZone(zone)}
+                activeOpacity={0.75}
+              >
+                <Text style={[styles.zoneChipText, active && styles.zoneChipTextActive]}>
+                  {zone}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
 
         {/* Manual override */}
         <Text style={styles.manualLabel}>Manual Override</Text>
@@ -711,6 +741,33 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     textTransform: 'uppercase',
     marginTop: spacing.xs,
+  },
+  zoneRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  zoneChip: {
+    flexGrow: 1,
+    flexBasis: '30%',
+    alignItems: 'center',
+    paddingVertical: spacing.sm + 2,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  zoneChipActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accent + '1F',
+  },
+  zoneChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textMuted,
+  },
+  zoneChipTextActive: {
+    color: colors.accent,
   },
   buttonRow: {
     flexDirection: 'row',
