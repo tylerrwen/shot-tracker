@@ -31,7 +31,12 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
+
+# Claude Code (keep shared .claude/settings.json, ignore personal/local files)
+.claude/settings.local.json
+CLAUDE.local.md
 
 # typescript
 *.tsbuildinfo
