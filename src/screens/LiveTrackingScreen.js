@@ -7,18 +7,16 @@ import {
   ActivityIndicator,
   ScrollView,
 } from 'react-native';
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { Accelerometer } from 'expo-sensors';
 import * as Speech from 'expo-speech';
-import { useFocusEffect } from '@react-navigation/native';
+import { useIsFocused } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing } from '../theme';
 import { ANTHROPIC_API_KEY } from '../config';
 
-const SHOT_THRESHOLD = 1.8;     // g-force magnitude to trigger detection
-const DEBOUNCE_MS   = 3000;     // min ms between shots
-const AUTO_DISMISS  = 8000;     // ms before result card auto-clears
+const DETECT_INTERVAL = 2500;   // ms between auto scan bursts while a session runs
+const AUTO_DISMISS    = 6000;   // ms a detected-shot result card stays before scanning resumes
 
 // Court zones — every shot is stamped with the currently selected zone so the
 // Shot Chart and Session Summary can build their per-zone heat maps.
@@ -143,71 +141,32 @@ const rcStyles = StyleSheet.create({
   },
 });
 
-// ── Error card ───────────────────────────────────────────────────────────────
-
-function ErrorCard({ onRetry, onDismiss }) {
-  return (
-    <View style={[rcStyles.card, { borderColor: colors.miss + '44' }]}>
-      <View style={rcStyles.topRow}>
-        <Ionicons name="warning-outline" size={20} color={colors.miss} />
-        <Text style={[rcStyles.resultLabel, { color: colors.miss, flex: 1 }]}>
-          Analysis failed
-        </Text>
-        <TouchableOpacity onPress={onDismiss} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-          <Ionicons name="close" size={18} color={colors.textMuted} />
-        </TouchableOpacity>
-      </View>
-      <Text style={rcStyles.summary}>Could not analyze the shot. Check your API key or try again.</Text>
-      <TouchableOpacity style={errStyles.retryBtn} onPress={onRetry}>
-        <Text style={errStyles.retryText}>Retry Analysis</Text>
-      </TouchableOpacity>
-    </View>
-  );
-}
-
-const errStyles = StyleSheet.create({
-  retryBtn: {
-    borderWidth: 1,
-    borderColor: colors.accent,
-    borderRadius: 8,
-    paddingVertical: 8,
-    alignItems: 'center',
-    marginTop: 2,
-  },
-  retryText: {
-    color: colors.accent,
-    fontWeight: '600',
-    fontSize: 13,
-  },
-});
-
 // ── Main screen ──────────────────────────────────────────────────────────────
 
 export default function LiveTrackingScreen({ navigation }) {
   const cameraRef = useRef(null);
   const [permission, requestPermission] = useCameraPermissions();
+  const isFocused = useIsFocused();
 
   const [shots,          setShots]          = useState([]);
   const [status,         setStatus]         = useState('idle');
   const [analysisResult, setAnalysisResult] = useState(null);
-  const [capturedFrames, setCapturedFrames] = useState(null);
   const [selectedZone,   setSelectedZone]   = useState('Mid');
+  const [sessionActive,  setSessionActive]  = useState(false);
+  const [cameraReady,    setCameraReady]    = useState(false);
+  const [errorNote,      setErrorNote]      = useState(null);
 
-  // Keep a ref in sync so the accelerometer capture closure reads the live zone
+  // Keep refs in sync so the async capture closures read live values
   const selectedZoneRef = useRef(selectedZone);
   selectedZoneRef.current = selectedZone;
+  const sessionActiveRef = useRef(sessionActive);
+  sessionActiveRef.current = sessionActive;
 
   // Stable refs
-  const startTime     = useRef(null);
-  const lastShotTime  = useRef(0);
-  const isCapturing   = useRef(false);
-  const cameraReady   = useRef(false);
-  const statusRef     = useRef('idle');
-  const dismissTimer  = useRef(null);
-  const doCapture     = useRef(null); // updated every render
-
-  // Keep statusRef in sync without adding status to effect deps
-  statusRef.current = status;
+  const startTime    = useRef(null);
+  const isCapturing  = useRef(false);
+  const dismissTimer = useRef(null);
+  const doCapture    = useRef(null); // updated every render
 
   const makes = shots.filter(s => s.result === 'Make').length;
   const misses = shots.filter(s => s.result === 'Miss').length;
@@ -215,33 +174,35 @@ export default function LiveTrackingScreen({ navigation }) {
   const pct    = total > 0 ? Math.round((makes / total) * 100) : 0;
   const pctColor = total === 0 ? colors.text : pct >= 50 ? colors.make : colors.miss;
 
-  // Accelerometer — runs only while this tab is focused
-  useFocusEffect(
-    useCallback(() => {
-      Accelerometer.setUpdateInterval(100);
-      const sub = Accelerometer.addListener(({ x, y, z }) => {
-        const mag = Math.sqrt(x * x + y * y + z * z);
-        const now = Date.now();
-        if (
-          mag > SHOT_THRESHOLD &&
-          !isCapturing.current &&
-          statusRef.current === 'idle' &&
-          now - lastShotTime.current > DEBOUNCE_MS &&
-          cameraReady.current
-        ) {
-          doCapture.current?.();
-        }
-      });
-      return () => sub.remove();
-    }, [])
-  );
+  // ── Auto detection loop ──────────────────────────────────────────────────
+  // While a session is active, focused, and the camera is idle, schedule the
+  // next scan burst. Each burst leaves 'idle' (clearing this timer) and returns
+  // to 'idle' when done, which re-arms the loop for the following scan.
+  useEffect(() => {
+    if (!sessionActive || !isFocused || !cameraReady || status !== 'idle') return;
+    const t = setTimeout(() => { doCapture.current?.(); }, DETECT_INTERVAL);
+    return () => clearTimeout(t);
+  }, [sessionActive, isFocused, cameraReady, status]);
+
+  // Stop speech / timers if we leave the screen
+  useEffect(() => {
+    if (!isFocused) {
+      Speech.stop();
+      clearTimeout(dismissTimer.current);
+    }
+  }, [isFocused]);
 
   // ── Capture sequence ───────────────────────────────────────────────────────
 
   async function captureAndAnalyze() {
-    if (isCapturing.current || !cameraRef.current) return;
+    if (
+      isCapturing.current ||
+      !cameraRef.current ||
+      !cameraReady ||
+      !sessionActiveRef.current
+    ) return;
+
     isCapturing.current = true;
-    lastShotTime.current = Date.now();
     if (startTime.current === null) startTime.current = Date.now();
     setStatus('capturing');
 
@@ -252,17 +213,16 @@ export default function LiveTrackingScreen({ navigation }) {
       await delay(300);
       const f3 = await cameraRef.current.takePictureAsync({ base64: true, quality: 0.5 });
 
-      const frames = [f1.base64, f2.base64, f3.base64];
-      setCapturedFrames(frames);
-      await analyzeFrames(frames);
+      await analyzeFrames([f1.base64, f2.base64, f3.base64]);
     } catch (err) {
       console.error('Capture error:', err);
-      setStatus('error');
+      setErrorNote('Camera error — retrying…');
+      setStatus('idle');
       isCapturing.current = false;
     }
   }
 
-  // Keep ref current every render so the accelerometer closure can call it
+  // Keep ref current every render so the detection loop can call it
   doCapture.current = captureAndAnalyze;
 
   // ── API call ───────────────────────────────────────────────────────────────
@@ -278,10 +238,10 @@ export default function LiveTrackingScreen({ navigation }) {
           'anthropic-version': '2023-06-01',
         },
         body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
+          model: 'claude-sonnet-4-6',
           max_tokens: 512,
           system:
-            'You are a basketball shot analyst. Analyze these 3 frames of a basketball shot and return ONLY a JSON object.',
+            'You are a basketball shot analyst. You receive 3 sequential frames sampled from a phone mounted to film a player. First decide whether these frames actually show a basketball shot being taken (a ball released toward a hoop). Return ONLY a JSON object with no other text.',
           messages: [
             {
               role: 'user',
@@ -291,7 +251,7 @@ export default function LiveTrackingScreen({ navigation }) {
                 { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: frames[2] } },
                 {
                   type: 'text',
-                  text: 'These frames are pre-release, release, and follow-through. Return ONLY this JSON with no other text: {"result":"make"|"miss","confidence":0-100,"form_tips":["tip1","tip2"],"shot_score":0-100,"feedback_summary":"one sentence"}',
+                  text: 'Frames are ~0.25s apart. If they do NOT clearly show a shot attempt (e.g. dribbling, standing, walking, or an empty court), return ONLY {"shot_detected":false}. If they DO show a shot, return ONLY {"shot_detected":true,"result":"make"|"miss","confidence":0-100,"form_tips":["tip1","tip2"],"shot_score":0-100,"feedback_summary":"one sentence"}.',
                 },
               ],
             },
@@ -306,6 +266,15 @@ export default function LiveTrackingScreen({ navigation }) {
       const match = text.match(/\{[\s\S]*\}/);
       if (!match) throw new Error('No JSON in response');
       const parsed = JSON.parse(match[0]);
+
+      setErrorNote(null);
+
+      // No shot in this burst — silently resume scanning.
+      if (!parsed.shot_detected) {
+        isCapturing.current = false;
+        setStatus('idle');
+        return;
+      }
 
       const elapsed = formatElapsed(Date.now() - startTime.current);
       setShots(prev => [
@@ -334,13 +303,28 @@ export default function LiveTrackingScreen({ navigation }) {
 
     } catch (err) {
       console.error('Analysis error:', err);
-      setStatus('error');
+      setErrorNote('Analysis failed — retrying…');
+      setStatus('idle');
     } finally {
       isCapturing.current = false;
     }
   }
 
   // ── Actions ────────────────────────────────────────────────────────────────
+
+  function startSession() {
+    if (startTime.current === null) startTime.current = Date.now();
+    setErrorNote(null);
+    setSessionActive(true);
+  }
+
+  function pauseSession() {
+    Speech.stop();
+    clearTimeout(dismissTimer.current);
+    setSessionActive(false);
+    setStatus('idle');
+    setAnalysisResult(null);
+  }
 
   function recordManually(result) {
     if (startTime.current === null) startTime.current = Date.now();
@@ -355,25 +339,22 @@ export default function LiveTrackingScreen({ navigation }) {
     setAnalysisResult(null);
   }
 
-  function retry() {
-    if (capturedFrames) analyzeFrames(capturedFrames);
-  }
-
   function newSession() {
     clearTimeout(dismissTimer.current);
     Speech.stop();
     setShots([]);
     startTime.current   = null;
-    lastShotTime.current = 0;
-    isCapturing.current  = false;
+    isCapturing.current = false;
+    setSessionActive(false);
     setStatus('idle');
     setAnalysisResult(null);
-    setCapturedFrames(null);
+    setErrorNote(null);
   }
 
   function endSession() {
     clearTimeout(dismissTimer.current);
     Speech.stop();
+    setSessionActive(false);
     const durationMs = startTime.current ? Date.now() - startTime.current : 0;
     navigation.navigate('SessionSummary', {
       shots,
@@ -415,9 +396,9 @@ export default function LiveTrackingScreen({ navigation }) {
           ref={cameraRef}
           style={StyleSheet.absoluteFill}
           facing="back"
-          onCameraReady={() => { cameraReady.current = true; }}
+          onCameraReady={() => setCameraReady(true)}
         />
-        {/* Overlay when not idle */}
+        {/* Overlay while a burst is in flight */}
         {(status === 'capturing' || status === 'analyzing') && (
           <View style={styles.cameraOverlay}>
             <ActivityIndicator
@@ -432,11 +413,16 @@ export default function LiveTrackingScreen({ navigation }) {
             </Text>
           </View>
         )}
-        {/* Idle indicator */}
+        {/* Scanning / paused badge */}
         {status === 'idle' && (
           <View style={styles.watchingBadge}>
-            <View style={styles.watchingDot} />
-            <Text style={styles.watchingText}>Watching for shots</Text>
+            <View style={[
+              styles.watchingDot,
+              { backgroundColor: sessionActive ? colors.make : colors.textMuted },
+            ]} />
+            <Text style={styles.watchingText}>
+              {sessionActive ? 'Scanning for shots' : 'Paused'}
+            </Text>
           </View>
         )}
       </View>
@@ -445,8 +431,8 @@ export default function LiveTrackingScreen({ navigation }) {
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
-  const liveDotColor = status === 'idle' ? '#EF4444' : colors.accent;
-  const liveLabel    = status === 'idle' ? 'LIVE' : status.toUpperCase();
+  const liveDotColor = !sessionActive ? colors.textMuted : status === 'idle' ? '#EF4444' : colors.accent;
+  const liveLabel    = !sessionActive ? 'READY' : status === 'idle' ? 'LIVE' : status.toUpperCase();
 
   return (
     <SafeAreaView style={styles.container}>
@@ -497,22 +483,47 @@ export default function LiveTrackingScreen({ navigation }) {
           </View>
         </View>
 
-        {/* Result / Error cards */}
+        {/* Result card */}
         {status === 'result' && analysisResult && (
           <ResultCard result={analysisResult} onDismiss={dismiss} />
-        )}
-        {status === 'error' && (
-          <ErrorCard onRetry={retry} onDismiss={() => setStatus('idle')} />
         )}
 
         {/* Status line */}
         <Text style={styles.statusLine}>
-          {status === 'idle'      && (total === 0 ? 'Ready — swing to detect a shot' : `${total} shot${total === 1 ? '' : 's'} tracked`)}
-          {status === 'capturing' && 'Shot detected — capturing frames…'}
-          {status === 'analyzing' && 'Sending to AI for analysis…'}
-          {status === 'result'    && 'Logged — ready for next shot'}
-          {status === 'error'     && 'Analysis failed'}
+          {errorNote
+            ? errorNote
+            : status === 'capturing'
+            ? 'Shot detected — capturing frames…'
+            : status === 'analyzing'
+            ? 'Checking frames with AI…'
+            : status === 'result'
+            ? 'Logged — resuming scan'
+            : sessionActive
+            ? (total === 0 ? 'Scanning for shots…' : `${total} shot${total === 1 ? '' : 's'} tracked · scanning`)
+            : (total === 0 ? 'Mount your phone, then Start Training' : `${total} shot${total === 1 ? '' : 's'} tracked · paused`)}
         </Text>
+
+        {/* Start / Pause detection */}
+        {!sessionActive ? (
+          <TouchableOpacity
+            style={[styles.sessionBtn, styles.startBtn, !permission?.granted && styles.sessionBtnDisabled]}
+            onPress={startSession}
+            disabled={!permission?.granted}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="play" size={18} color="#000" />
+            <Text style={styles.startBtnText}>Start Training</Text>
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity
+            style={[styles.sessionBtn, styles.pauseBtn]}
+            onPress={pauseSession}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="pause" size={18} color={colors.accent} />
+            <Text style={styles.pauseBtnText}>Pause Detection</Text>
+          </TouchableOpacity>
+        )}
 
         {/* Shooting zone — applied to every shot (auto + manual) */}
         <Text style={styles.manualLabel}>Shooting Zone</Text>
@@ -687,7 +698,6 @@ const styles = StyleSheet.create({
     width: 6,
     height: 6,
     borderRadius: 3,
-    backgroundColor: colors.make,
   },
   watchingText: {
     color: '#fff',
@@ -733,6 +743,35 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     color: colors.textMuted,
     fontSize: 12,
+  },
+  sessionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: spacing.md,
+    borderRadius: 12,
+  },
+  sessionBtnDisabled: {
+    opacity: 0.4,
+  },
+  startBtn: {
+    backgroundColor: colors.accent,
+  },
+  startBtnText: {
+    color: '#000',
+    fontWeight: '700',
+    fontSize: 15,
+  },
+  pauseBtn: {
+    borderWidth: 1,
+    borderColor: colors.accent,
+    backgroundColor: colors.accent + '14',
+  },
+  pauseBtnText: {
+    color: colors.accent,
+    fontWeight: '700',
+    fontSize: 15,
   },
   manualLabel: {
     fontSize: 11,
