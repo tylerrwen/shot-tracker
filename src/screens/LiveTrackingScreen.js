@@ -9,14 +9,24 @@ import {
 } from 'react-native';
 import { useState, useRef, useEffect } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { Accelerometer } from 'expo-sensors';
 import * as Speech from 'expo-speech';
 import { useIsFocused } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing } from '../theme';
 import { ANTHROPIC_API_KEY } from '../config';
 
-const DETECT_INTERVAL = 2500;   // ms between auto scan bursts while a session runs
-const AUTO_DISMISS    = 6000;   // ms a detected-shot result card stays before scanning resumes
+// Detection is motion-gated: while a session runs we watch the phone's
+// accelerometer and fire a capture burst the moment it registers real motion (a
+// handled / bumped rig, a rebound landing near it, handheld use, etc.). A slow
+// fallback poll still runs so a perfectly stationary mounted phone keeps catching
+// shots — just less often. This replaces blind 2.5s polling and cuts the number
+// of vision API calls dramatically.
+const FALLBACK_INTERVAL = 9000;   // ms between safety-net scans when the rig is still
+const MOTION_THRESHOLD  = 0.18;   // g deviation from rest (~1g) that counts as motion
+const MOTION_COOLDOWN   = 3000;   // min ms between motion-triggered captures
+const ACCEL_INTERVAL    = 200;    // accelerometer sample interval (ms)
+const AUTO_DISMISS      = 6000;   // ms a detected-shot result card stays before scanning resumes
 
 // Court zones — every shot is stamped with the currently selected zone so the
 // Shot Chart and Session Summary can build their per-zone heat maps.
@@ -155,18 +165,22 @@ export default function LiveTrackingScreen({ navigation }) {
   const [sessionActive,  setSessionActive]  = useState(false);
   const [cameraReady,    setCameraReady]    = useState(false);
   const [errorNote,      setErrorNote]      = useState(null);
+  const [motionArmed,    setMotionArmed]    = useState(false);
 
   // Keep refs in sync so the async capture closures read live values
   const selectedZoneRef = useRef(selectedZone);
   selectedZoneRef.current = selectedZone;
   const sessionActiveRef = useRef(sessionActive);
   sessionActiveRef.current = sessionActive;
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   // Stable refs
   const startTime    = useRef(null);
   const isCapturing  = useRef(false);
   const dismissTimer = useRef(null);
   const doCapture    = useRef(null); // updated every render
+  const lastCapture  = useRef(0);    // ms timestamp of last capture (motion cooldown)
 
   const makes = shots.filter(s => s.result === 'Make').length;
   const misses = shots.filter(s => s.result === 'Miss').length;
@@ -174,13 +188,38 @@ export default function LiveTrackingScreen({ navigation }) {
   const pct    = total > 0 ? Math.round((makes / total) * 100) : 0;
   const pctColor = total === 0 ? colors.text : pct >= 50 ? colors.make : colors.miss;
 
-  // ── Auto detection loop ──────────────────────────────────────────────────
-  // While a session is active, focused, and the camera is idle, schedule the
-  // next scan burst. Each burst leaves 'idle' (clearing this timer) and returns
-  // to 'idle' when done, which re-arms the loop for the following scan.
+  // ── Motion-gated detection ────────────────────────────────────────────────
+  // Check once whether this device exposes an accelerometer (native only). If
+  // not, we silently fall back to the safety-net poll below.
+  useEffect(() => {
+    let active = true;
+    Accelerometer.isAvailableAsync()
+      .then(ok => { if (active) setMotionArmed(ok); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, []);
+
+  // Watch the accelerometer while a session is live and fire a capture the moment
+  // it registers real motion, throttled by MOTION_COOLDOWN. Refs keep the gating
+  // reads current so we don't re-subscribe on every status change.
+  useEffect(() => {
+    if (!motionArmed || !sessionActive || !isFocused || !cameraReady) return;
+    Accelerometer.setUpdateInterval(ACCEL_INTERVAL);
+    const sub = Accelerometer.addListener(({ x, y, z }) => {
+      if (statusRef.current !== 'idle' || isCapturing.current) return;
+      if (Date.now() - lastCapture.current < MOTION_COOLDOWN) return;
+      const magnitude = Math.sqrt(x * x + y * y + z * z);
+      if (Math.abs(magnitude - 1) > MOTION_THRESHOLD) doCapture.current?.();
+    });
+    return () => sub.remove();
+  }, [motionArmed, sessionActive, isFocused, cameraReady]);
+
+  // Safety-net poll: while idle, schedule a fallback scan so a perfectly still
+  // (mounted) phone still catches shots even when no motion is sensed. Returning
+  // to 'idle' after each burst re-arms this timer.
   useEffect(() => {
     if (!sessionActive || !isFocused || !cameraReady || status !== 'idle') return;
-    const t = setTimeout(() => { doCapture.current?.(); }, DETECT_INTERVAL);
+    const t = setTimeout(() => { doCapture.current?.(); }, FALLBACK_INTERVAL);
     return () => clearTimeout(t);
   }, [sessionActive, isFocused, cameraReady, status]);
 
@@ -203,6 +242,7 @@ export default function LiveTrackingScreen({ navigation }) {
     ) return;
 
     isCapturing.current = true;
+    lastCapture.current = Date.now();
     if (startTime.current === null) startTime.current = Date.now();
     setStatus('capturing');
 
@@ -421,7 +461,9 @@ export default function LiveTrackingScreen({ navigation }) {
               { backgroundColor: sessionActive ? colors.make : colors.textMuted },
             ]} />
             <Text style={styles.watchingText}>
-              {sessionActive ? 'Scanning for shots' : 'Paused'}
+              {sessionActive
+                ? (motionArmed ? 'Motion-armed · watching' : 'Watching for shots')
+                : 'Paused'}
             </Text>
           </View>
         )}
