@@ -28,6 +28,18 @@ const MOTION_COOLDOWN   = 3000;   // min ms between motion-triggered captures
 const ACCEL_INTERVAL    = 200;    // accelerometer sample interval (ms)
 const AUTO_DISMISS      = 6000;   // ms a detected-shot result card stays before scanning resumes
 
+// Capture burst — the make/miss verdict is decided at the rim ~0.8–1.2s AFTER
+// release, so the burst has to span the whole shot arc, not just the release.
+// We grab NUM_FRAMES evenly spaced over ~FRAME_GAP each so the sequence reliably
+// includes the ball reaching (or missing) the hoop.
+const NUM_FRAMES   = 5;    // frames per burst
+const FRAME_GAP    = 280;  // ms target gap between frames (real gap ≈ this + capture time)
+const FRAME_QUALITY = 0.6; // JPEG quality — a touch higher so the ball is legible at the rim
+
+// Only log a detection this confident. Lower-confidence bursts are dropped rather
+// than recorded as a (likely wrong) make/miss, which keeps session stats clean.
+const MIN_CONFIDENCE = 55;
+
 // Court zones — every shot is stamped with the currently selected zone so the
 // Shot Chart and Session Summary can build their per-zone heat maps.
 const ZONES = ['Left', 'Paint', 'Right', 'Mid', 'FT', '3PT'];
@@ -247,13 +259,22 @@ export default function LiveTrackingScreen({ navigation }) {
     setStatus('capturing');
 
     try {
-      const f1 = await cameraRef.current.takePictureAsync({ base64: true, quality: 0.5 });
-      await delay(200);
-      const f2 = await cameraRef.current.takePictureAsync({ base64: true, quality: 0.5 });
-      await delay(300);
-      const f3 = await cameraRef.current.takePictureAsync({ base64: true, quality: 0.5 });
+      // Burst across the full shot arc so the ball's rim interaction is captured.
+      // skipProcessing + shutterSound:false keep each frame fast and silent so
+      // the frames stay tightly spaced and the burst isn't a rattle of clicks.
+      const frames = [];
+      for (let i = 0; i < NUM_FRAMES; i++) {
+        const shot = await cameraRef.current.takePictureAsync({
+          base64: true,
+          quality: FRAME_QUALITY,
+          skipProcessing: true,
+          shutterSound: false,
+        });
+        frames.push(shot.base64);
+        if (i < NUM_FRAMES - 1) await delay(FRAME_GAP);
+      }
 
-      await analyzeFrames([f1.base64, f2.base64, f3.base64]);
+      await analyzeFrames(frames);
     } catch (err) {
       console.error('Capture error:', err);
       setErrorNote('Camera error — retrying…');
@@ -270,34 +291,57 @@ export default function LiveTrackingScreen({ navigation }) {
   async function analyzeFrames(frames) {
     setStatus('analyzing');
     try {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': ANTHROPIC_API_KEY,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
+      // The frames are already captured, so a transient network/5xx blip would
+      // otherwise throw away a real shot. Retry the request once before giving up.
+      const body = JSON.stringify({
           model: 'claude-sonnet-4-6',
           max_tokens: 512,
           system:
-            'You are a basketball shot analyst. You receive 3 sequential frames sampled from a phone mounted to film a player. First decide whether these frames actually show a basketball shot being taken (a ball released toward a hoop). Return ONLY a JSON object with no other text.',
+            'You are a basketball shot analyst. You receive a sequence of chronological frames from a phone mounted to film a player, spanning a full shot attempt from release through the ball reaching the hoop. Track the ball across the frames and reason about its trajectory relative to the rim before deciding. Return ONLY a JSON object with no other text.',
           messages: [
             {
               role: 'user',
               content: [
-                { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: frames[0] } },
-                { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: frames[1] } },
-                { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: frames[2] } },
+                ...frames.map(data => ({
+                  type: 'image',
+                  source: { type: 'base64', media_type: 'image/jpeg', data },
+                })),
                 {
                   type: 'text',
-                  text: 'Frames are ~0.25s apart. If they do NOT clearly show a shot attempt (e.g. dribbling, standing, walking, or an empty court), return ONLY {"shot_detected":false}. If they DO show a shot, return ONLY {"shot_detected":true,"result":"make"|"miss","confidence":0-100,"form_tips":["tip1","tip2"],"shot_score":0-100,"feedback_summary":"one sentence"}.',
+                  text:
+                    `The ${frames.length} frames above are in chronological order, ~${Math.round(FRAME_GAP)}ms apart, covering one shot attempt.\n\n` +
+                    'Step 1 — Is this a shot? If the frames do NOT clearly show a basketball being released toward a hoop (e.g. dribbling, standing, walking, warmup, or an empty court), return ONLY {"shot_detected":false}.\n\n' +
+                    'Step 2 — If it IS a shot, judge the outcome by the ball\'s path near the rim across the frames:\n' +
+                    '• "make" — the ball passes downward through the rim/net.\n' +
+                    '• "miss" — the ball caroms off the rim or backboard away from the basket, or is short/long (airball).\n' +
+                    'If the frames do not actually show the ball reaching the rim (outcome not visible), set "result" to your best estimate but keep "confidence" low (below 50).\n\n' +
+                    'Set "confidence" to how sure you are of the make/miss call given what the frames show. Base "shot_score" on release, arc, and follow-through form.\n\n' +
+                    'Return ONLY {"shot_detected":true,"result":"make"|"miss","confidence":0-100,"form_tips":["tip1","tip2"],"shot_score":0-100,"feedback_summary":"one sentence"}.',
                 },
               ],
             },
           ],
-        }),
-      });
+        });
+
+      let res;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          res = await fetch('https://api.anthropic.com/v1/messages', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': ANTHROPIC_API_KEY,
+              'anthropic-version': '2023-06-01',
+            },
+            body,
+          });
+          // Retry once on rate-limit / server errors; other statuses fall through.
+          if (res.status !== 429 && res.status < 500) break;
+        } catch (netErr) {
+          if (attempt === 1) throw netErr; // out of retries
+        }
+        await delay(600);
+      }
 
       if (!res.ok) throw new Error(`API ${res.status}`);
 
@@ -311,6 +355,15 @@ export default function LiveTrackingScreen({ navigation }) {
 
       // No shot in this burst — silently resume scanning.
       if (!parsed.shot_detected) {
+        isCapturing.current = false;
+        setStatus('idle');
+        return;
+      }
+
+      // Shot detected but the model isn't sure enough of the make/miss call
+      // (e.g. the ball's rim interaction wasn't clearly in frame). Drop it rather
+      // than record a likely-wrong result — a wrong make/miss is worse than a miss.
+      if (typeof parsed.confidence === 'number' && parsed.confidence < MIN_CONFIDENCE) {
         isCapturing.current = false;
         setStatus('idle');
         return;
