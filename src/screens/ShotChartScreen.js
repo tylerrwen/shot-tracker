@@ -11,6 +11,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Svg, { Circle, Line, Path, Rect } from 'react-native-svg';
 import { colors, spacing } from '../theme';
+import { ZONES, getZoneStats, scoreColor } from '../shots';
 
 // ── Half-court geometry (6 px = 1 ft, baseline at top) ───────────────────────
 const VW  = 340;
@@ -45,43 +46,13 @@ const ZONE_RECTS = {
   '3PT':  { x: CL,   y: FTY,       w: CR - CL,       h: VH - FTY  },
 };
 
-// Label anchor points for each zone on the court
-const ZONE_LABELS = {
-  Paint: { x: CX,  y: 94  },
-  Left:  { x: 50,  y: 94  },
-  Right: { x: 290, y: 94  },
-  FT:    { x: CX,  y: FTY + 4 },
-  Mid:   { x: CX,  y: FTY + 28 },
-  '3PT': { x: CX,  y: 212 },
-};
-
-const ZONES = ['Left', 'Paint', 'Right', 'Mid', 'FT', '3PT'];
-
+// SVG heat-fill variant of the shared scoreColor — same tiers, rgba output so the
+// court overlays can be tuned by opacity.
 function zoneColor(pct, opacity) {
   if (pct === null) return `rgba(255,255,255,0)`;
   if (pct >= 50) return `rgba(74,222,128,${opacity})`;
   if (pct >= 35) return `rgba(245,166,35,${opacity})`;
   return `rgba(248,113,113,${opacity})`;
-}
-
-function zoneTextColor(pct) {
-  if (pct === null) return colors.textMuted;
-  if (pct >= 50) return colors.make;
-  if (pct >= 35) return colors.accent;
-  return colors.miss;
-}
-
-function getStats(allShots) {
-  const byZone = {};
-  for (const z of ZONES) {
-    const zs = allShots.filter(s => s.zone === z);
-    byZone[z] = {
-      makes: zs.filter(s => s.result === 'Make').length,
-      total: zs.length,
-      pct: zs.length > 0 ? Math.round((zs.filter(s => s.result === 'Make').length / zs.length) * 100) : null,
-    };
-  }
-  return byZone;
 }
 
 function Court({ width, zoneStats }) {
@@ -164,8 +135,8 @@ export default function ShotChartScreen() {
   const total = allShots.length;
   const makes = allShots.filter(s => s.result === 'Make').length;
   const accuracy = total > 0 ? Math.round((makes / total) * 100) : 0;
-  const pctColor = total === 0 ? colors.text : accuracy >= 50 ? colors.make : accuracy >= 35 ? colors.accent : colors.miss;
-  const zoneStats = getStats(allShots);
+  const pctColor = total === 0 ? colors.text : scoreColor(accuracy);
+  const zoneStats = getZoneStats(allShots);
   const hasZoneData = allShots.some(s => s.zone);
 
   const isEmpty = total === 0;
@@ -219,7 +190,7 @@ export default function ShotChartScreen() {
                     <Text style={styles.zoneName}>{zone}</Text>
                     {pct !== null ? (
                       <>
-                        <Text style={[styles.zonePct, { color: zoneTextColor(pct) }]}>
+                        <Text style={[styles.zonePct, { color: scoreColor(pct) }]}>
                           {pct}%
                         </Text>
                         <Text style={styles.zoneFrac}>{zm}/{zt}</Text>
