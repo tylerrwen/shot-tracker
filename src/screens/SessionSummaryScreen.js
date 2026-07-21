@@ -6,6 +6,7 @@ import {
   SafeAreaView,
   TouchableOpacity,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
 import { useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -49,9 +50,15 @@ export default function SessionSummaryScreen({ route, navigation }) {
       const raw = await AsyncStorage.getItem('sessions');
       const existing = raw ? JSON.parse(raw) : [];
       await AsyncStorage.setItem('sessions', JSON.stringify([session, ...existing]));
-    } finally {
+    } catch (err) {
+      // Don't navigate away on a failed write — that would drop the session
+      // silently. Keep the summary on screen so the user can retry Save.
+      console.error('Failed to save session:', err);
       setSaving(false);
+      Alert.alert('Save Failed', "Couldn't save this session. Please try again.");
+      return;
     }
+    setSaving(false);
     navigation.navigate('Main', { screen: 'History' });
   }
 
