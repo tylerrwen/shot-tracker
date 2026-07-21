@@ -34,9 +34,11 @@ yarn-error.*
 .env
 .env*.local
 
-# Claude Code (keep shared .claude/settings.json, ignore personal/local files)
-.claude/settings.local.json
+# Claude Code / agent files (kept local, not tracked)
+.claude/
+CLAUDE.md
 CLAUDE.local.md
+AGENTS.md
 
 # typescript
 *.tsbuildinfo

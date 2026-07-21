@@ -14,18 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { colors, spacing } from '../theme';
-
-function formatSessionDate(idStr) {
-  const d = new Date(parseInt(idStr));
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const sessionDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-
-  if (sessionDay === todayStart) return `Today, ${timeStr}`;
-  if (sessionDay === todayStart - 86400000) return `Yesterday, ${timeStr}`;
-  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`;
-}
+import { formatSessionDate, scoreColor } from '../shots';
 
 function computeStreak(sessions) {
   if (sessions.length === 0) return 0;
@@ -52,15 +41,11 @@ function computeStreak(sessions) {
   return streak;
 }
 
+// Session rows use a slightly stricter tier than the shared scoreColor since a
+// full session at 45% still reads as "solid" here rather than a cold miss.
 function accuracyColor(pct) {
   if (pct >= 60) return colors.make;
   if (pct >= 45) return colors.accent;
-  return colors.miss;
-}
-
-function dotColor(pct) {
-  if (pct >= 50) return colors.make;
-  if (pct >= 35) return colors.accent;
   return colors.miss;
 }
 
@@ -99,7 +84,7 @@ function TrendChart({ sessions, width }) {
           strokeLinecap="round" strokeLinejoin="round"
         />
         {pts.map((p, i) => (
-          <Circle key={i} cx={p.x} cy={p.y} r={3.5} fill={dotColor(p.pct)} />
+          <Circle key={i} cx={p.x} cy={p.y} r={3.5} fill={scoreColor(p.pct)} />
         ))}
       </Svg>
       <View style={chartStyles.refLabel}>
