@@ -10,7 +10,17 @@ import {
 import { useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { colors, spacing } from '../theme';
-import { ZONES, getZoneStats, scoreColor } from '../shots';
+
+const ZONES = ['Left', 'Paint', 'Right', 'Mid', 'FT', '3PT'];
+
+function getZoneStats(shots) {
+  const stats = {};
+  for (const zone of ZONES) {
+    const zoned = shots.filter(s => s.zone === zone);
+    stats[zone] = { makes: zoned.filter(s => s.result === 'Make').length, total: zoned.length };
+  }
+  return stats;
+}
 
 export default function SessionSummaryScreen({ route, navigation }) {
   const params = route.params;
@@ -31,9 +41,9 @@ export default function SessionSummaryScreen({ route, navigation }) {
 
   const { shots, makes, misses, accuracy, duration, startedAt } = params;
   const total = shots.length;
-  const pctColor = scoreColor(accuracy);
+  const pctColor = accuracy >= 50 ? colors.make : accuracy >= 35 ? colors.accent : colors.miss;
   const zoneStats = getZoneStats(shots);
-  const hasZoneData = shots.some(s => s.zone);
+  const hasZoneData = shots.some(s => s.zone !== null);
 
   async function saveAndDone() {
     setSaving(true);
@@ -118,8 +128,16 @@ export default function SessionSummaryScreen({ route, navigation }) {
             <Text style={styles.sectionLabel}>Zone Breakdown</Text>
             <View style={styles.zoneGrid}>
               {ZONES.map(zone => {
-                const { makes: zm, total: zt, pct } = zoneStats[zone];
-                const cellColor = scoreColor(pct);
+                const { makes: zm, total: zt } = zoneStats[zone];
+                const pct = zt > 0 ? Math.round((zm / zt) * 100) : null;
+                const cellColor =
+                  pct === null
+                    ? colors.textMuted
+                    : pct >= 50
+                    ? colors.make
+                    : pct >= 35
+                    ? colors.accent
+                    : colors.miss;
                 return (
                   <View key={zone} style={styles.zoneCell}>
                     <Text style={styles.zoneName}>{zone}</Text>

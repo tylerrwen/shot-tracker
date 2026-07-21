@@ -14,7 +14,6 @@ import * as Speech from 'expo-speech';
 import { useIsFocused } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing } from '../theme';
-import { ZONES } from '../shots';
 import { ANTHROPIC_API_KEY } from '../config';
 
 // Detection is motion-gated: while a session runs we watch the phone's
@@ -40,6 +39,10 @@ const FRAME_QUALITY = 0.6; // JPEG quality — a touch higher so the ball is leg
 // Only log a detection this confident. Lower-confidence bursts are dropped rather
 // than recorded as a (likely wrong) make/miss, which keeps session stats clean.
 const MIN_CONFIDENCE = 55;
+
+// Court zones — every shot is stamped with the currently selected zone so the
+// Shot Chart and Session Summary can build their per-zone heat maps.
+const ZONES = ['Left', 'Paint', 'Right', 'Mid', 'FT', '3PT'];
 
 const delay = ms => new Promise(r => setTimeout(r, ms));
 

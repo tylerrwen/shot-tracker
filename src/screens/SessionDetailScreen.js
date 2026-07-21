@@ -8,7 +8,29 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing } from '../theme';
-import { ZONES, getZoneStats, scoreColor, formatSessionDate } from '../shots';
+
+const ZONES = ['Left', 'Paint', 'Right', 'Mid', 'FT', '3PT'];
+
+function getZoneStats(shotLog) {
+  const stats = {};
+  for (const zone of ZONES) {
+    const zoned = shotLog.filter(s => s.zone === zone);
+    stats[zone] = { makes: zoned.filter(s => s.result === 'Make').length, total: zoned.length };
+  }
+  return stats;
+}
+
+function formatSessionDate(idStr) {
+  const d = new Date(parseInt(idStr));
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const sessionDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+  if (sessionDay === todayStart) return `Today, ${timeStr}`;
+  if (sessionDay === todayStart - 86400000) return `Yesterday, ${timeStr}`;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`;
+}
 
 export default function SessionDetailScreen({ route, navigation }) {
   const session = route.params?.session;
@@ -25,7 +47,7 @@ export default function SessionDetailScreen({ route, navigation }) {
 
   const { id, shots, makes, accuracy, duration, shotLog = [] } = session;
   const misses = shots - makes;
-  const pctColor = scoreColor(accuracy);
+  const pctColor = accuracy >= 50 ? colors.make : accuracy >= 35 ? colors.accent : colors.miss;
   const zoneStats = getZoneStats(shotLog);
   const hasZoneData = shotLog.some(s => s.zone);
 
@@ -79,8 +101,16 @@ export default function SessionDetailScreen({ route, navigation }) {
             <Text style={styles.sectionLabel}>Zone Breakdown</Text>
             <View style={styles.zoneGrid}>
               {ZONES.map(zone => {
-                const { makes: zm, total: zt, pct } = zoneStats[zone];
-                const cellColor = scoreColor(pct);
+                const { makes: zm, total: zt } = zoneStats[zone];
+                const pct = zt > 0 ? Math.round((zm / zt) * 100) : null;
+                const cellColor =
+                  pct === null
+                    ? colors.textMuted
+                    : pct >= 50
+                    ? colors.make
+                    : pct >= 35
+                    ? colors.accent
+                    : colors.miss;
                 return (
                   <View key={zone} style={styles.zoneCell}>
                     <Text style={styles.zoneName}>{zone}</Text>
