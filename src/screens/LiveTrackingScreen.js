@@ -6,6 +6,7 @@ import {
   SafeAreaView,
   ActivityIndicator,
   ScrollView,
+  Platform,
 } from 'react-native';
 import { useState, useRef, useEffect } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
@@ -175,6 +176,7 @@ export default function LiveTrackingScreen({ navigation }) {
   const [cameraReady,    setCameraReady]    = useState(false);
   const [errorNote,      setErrorNote]      = useState(null);
   const [motionArmed,    setMotionArmed]    = useState(false);
+  const [hoopBox,        setHoopBox]        = useState(null); // last detected hoop, in frame %
 
   // Keep refs in sync so the async capture closures read live values
   const selectedZoneRef = useRef(selectedZone);
@@ -201,6 +203,9 @@ export default function LiveTrackingScreen({ navigation }) {
   // Check once whether this device exposes an accelerometer (native only). If
   // not, we silently fall back to the safety-net poll below.
   useEffect(() => {
+    // Web reports the accelerometer as "available" but throws when you actually
+    // subscribe, so treat it as unavailable and lean on the fallback poll there.
+    if (Platform.OS === 'web') return;
     let active = true;
     Accelerometer.isAvailableAsync()
       .then(ok => { if (active) setMotionArmed(ok); })
@@ -213,14 +218,23 @@ export default function LiveTrackingScreen({ navigation }) {
   // reads current so we don't re-subscribe on every status change.
   useEffect(() => {
     if (!motionArmed || !sessionActive || !isFocused || !cameraReady) return;
-    Accelerometer.setUpdateInterval(ACCEL_INTERVAL);
-    const sub = Accelerometer.addListener(({ x, y, z }) => {
-      if (statusRef.current !== 'idle' || isCapturing.current) return;
-      if (Date.now() - lastCapture.current < MOTION_COOLDOWN) return;
-      const magnitude = Math.sqrt(x * x + y * y + z * z);
-      if (Math.abs(magnitude - 1) > MOTION_THRESHOLD) doCapture.current?.();
-    });
-    return () => sub.remove();
+    // Guard the sensor wiring: if a platform lies about availability and throws
+    // here, degrade to the fallback poll instead of crashing the screen.
+    let sub;
+    try {
+      Accelerometer.setUpdateInterval(ACCEL_INTERVAL);
+      sub = Accelerometer.addListener(({ x, y, z }) => {
+        if (statusRef.current !== 'idle' || isCapturing.current) return;
+        if (Date.now() - lastCapture.current < MOTION_COOLDOWN) return;
+        const magnitude = Math.sqrt(x * x + y * y + z * z);
+        if (Math.abs(magnitude - 1) > MOTION_THRESHOLD) doCapture.current?.();
+      });
+    } catch (err) {
+      console.warn('Accelerometer unavailable, using fallback poll:', err);
+      setMotionArmed(false);
+      return;
+    }
+    return () => sub?.remove();
   }, [motionArmed, sessionActive, isFocused, cameraReady]);
 
   // Safety-net poll: while idle, schedule a fallback scan so a perfectly still
@@ -294,7 +308,7 @@ export default function LiveTrackingScreen({ navigation }) {
           model: 'claude-sonnet-4-6',
           max_tokens: 512,
           system:
-            'You are a basketball shot analyst. You receive a sequence of chronological frames from a phone mounted to film a player, spanning a full shot attempt from release through the ball reaching the hoop. Track the ball across the frames and reason about its trajectory relative to the rim before deciding. Return ONLY a JSON object with no other text.',
+            'You are a basketball shot analyst. You receive a sequence of chronological frames from a phone mounted to film a player, spanning a full shot attempt from release through the ball reaching the hoop. Track the ball across the frames and reason about its trajectory relative to the rim before deciding. You also locate the hoop in the frame. Return ONLY a JSON object with no other text.',
           messages: [
             {
               role: 'user',
@@ -307,13 +321,14 @@ export default function LiveTrackingScreen({ navigation }) {
                   type: 'text',
                   text:
                     `The ${frames.length} frames above are in chronological order, ~${Math.round(FRAME_GAP)}ms apart, covering one shot attempt.\n\n` +
-                    'Step 1 — Is this a shot? If the frames do NOT clearly show a basketball being released toward a hoop (e.g. dribbling, standing, walking, warmup, or an empty court), return ONLY {"shot_detected":false}.\n\n' +
-                    'Step 2 — If it IS a shot, judge the outcome by the ball\'s path near the rim across the frames:\n' +
+                    'Step 1 — Locate the hoop. If a basketball hoop (rim/backboard/net) is visible in the frames, report its bounding box as "hoop_box" using PERCENTAGES of the frame: {"x","y","w","h"} where x,y is the top-left corner and w,h are the width/height, each 0-100. Tightly enclose the rim and net. If no hoop is visible, set "hoop_box" to null.\n\n' +
+                    'Step 2 — Is this a shot? If the frames do NOT clearly show a basketball being released toward a hoop (e.g. dribbling, standing, walking, warmup, or an empty court), return {"shot_detected":false,"hoop_box":<box or null>} and nothing else.\n\n' +
+                    'Step 3 — If it IS a shot, judge the outcome by the ball\'s path near the rim across the frames:\n' +
                     '• "make" — the ball passes downward through the rim/net.\n' +
                     '• "miss" — the ball caroms off the rim or backboard away from the basket, or is short/long (airball).\n' +
                     'If the frames do not actually show the ball reaching the rim (outcome not visible), set "result" to your best estimate but keep "confidence" low (below 50).\n\n' +
                     'Set "confidence" to how sure you are of the make/miss call given what the frames show. Base "shot_score" on release, arc, and follow-through form.\n\n' +
-                    'Return ONLY {"shot_detected":true,"result":"make"|"miss","confidence":0-100,"form_tips":["tip1","tip2"],"shot_score":0-100,"feedback_summary":"one sentence"}.',
+                    'Return ONLY {"shot_detected":true,"hoop_box":{"x":0-100,"y":0-100,"w":0-100,"h":0-100}|null,"result":"make"|"miss","confidence":0-100,"form_tips":["tip1","tip2"],"shot_score":0-100,"feedback_summary":"one sentence"}.',
                 },
               ],
             },
@@ -349,6 +364,16 @@ export default function LiveTrackingScreen({ navigation }) {
       const parsed = JSON.parse(match[0]);
 
       setErrorNote(null);
+
+      // Update the on-camera net outline from this burst. A valid box is four
+      // in-range percentages; anything else clears the outline.
+      const b = parsed.hoop_box;
+      const inRange = n => typeof n === 'number' && n >= 0 && n <= 100;
+      if (b && inRange(b.x) && inRange(b.y) && inRange(b.w) && inRange(b.h) && b.w > 0 && b.h > 0) {
+        setHoopBox({ x: b.x, y: b.y, w: b.w, h: b.h });
+      } else {
+        setHoopBox(null);
+      }
 
       // No shot in this burst — silently resume scanning.
       if (!parsed.shot_detected) {
@@ -439,6 +464,7 @@ export default function LiveTrackingScreen({ navigation }) {
     setStatus('idle');
     setAnalysisResult(null);
     setErrorNote(null);
+    setHoopBox(null);
   }
 
   function endSession() {
@@ -488,6 +514,22 @@ export default function LiveTrackingScreen({ navigation }) {
           facing="back"
           onCameraReady={() => setCameraReady(true)}
         />
+        {/* Outline the detected net (positioned by frame percentages) */}
+        {hoopBox && (
+          <View
+            style={[
+              styles.netOutline,
+              {
+                left:   `${hoopBox.x}%`,
+                top:    `${hoopBox.y}%`,
+                width:  `${hoopBox.w}%`,
+                height: `${hoopBox.h}%`,
+              },
+            ]}
+          >
+            <Text style={styles.netLabel}>Net</Text>
+          </View>
+        )}
         {/* Overlay while a burst is in flight */}
         {(status === 'capturing' || status === 'analyzing') && (
           <View style={styles.cameraOverlay}>
@@ -761,6 +803,27 @@ const styles = StyleSheet.create({
     color: '#000',
     fontWeight: '700',
     fontSize: 13,
+  },
+  netOutline: {
+    position: 'absolute',
+    pointerEvents: 'none',
+    borderWidth: 2,
+    borderColor: colors.accent,
+    borderRadius: 6,
+    backgroundColor: colors.accent + '1A',
+  },
+  netLabel: {
+    position: 'absolute',
+    top: -16,
+    left: -1,
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#000',
+    backgroundColor: colors.accent,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    overflow: 'hidden',
   },
   cameraOverlay: {
     ...StyleSheet.absoluteFillObject,
