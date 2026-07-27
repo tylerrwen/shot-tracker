@@ -8,9 +8,11 @@
     "userInterfaceStyle": "dark",
     "plugins": [
       [
-        "expo-camera",
+        "react-native-vision-camera",
         {
-          "cameraPermission": "Allow Shot Tracker to use the camera for automatic shot detection."
+          "cameraPermissionText": "Allow Shot Tracker to use the camera for on-device shot detection.",
+          "enableMicrophonePermission": false,
+          "enableFrameProcessors": true
         }
       ]
     ],
